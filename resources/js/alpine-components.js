@@ -22,6 +22,10 @@ document.addEventListener('alpine:init', () => {
             // Ensure month/year are integers
             this.currentMonth = parseInt(this.currentMonth, 10);
             this.currentYear = parseInt(this.currentYear, 10);
+
+            // Safety net: if the tab is closed/refreshed with a lesson edit still
+            // pending, flush it with sendBeacon so nothing is lost.
+            window.addEventListener('beforeunload', () => this._beaconPendingLessons());
         },
 
         // ─────────────────────────────────────────────
@@ -39,7 +43,7 @@ document.addEventListener('alpine:init', () => {
             return monthName.charAt(0).toUpperCase() + monthName.slice(1) + ' ' + y;
         },
 
-        changeMonth(direction) {
+        async changeMonth(direction) {
             let month = parseInt(this.currentMonth, 10) + direction;
             let year = parseInt(this.currentYear, 10);
 
@@ -50,6 +54,10 @@ document.addEventListener('alpine:init', () => {
                 month = 12;
                 year--;
             }
+
+            // Persist any pending lesson-name edits BEFORE navigating away,
+            // otherwise the debounced save would be cancelled by the reload.
+            await this._flushLessons();
 
             // Navigate — the schedule data is persisted server-side per month
             location.href = `/?month=${month}&year=${year}`;
@@ -230,8 +238,8 @@ document.addEventListener('alpine:init', () => {
                 if (!data.valid) {
                     this.showNotification(data.reason, 'error');
                 } else {
+                    this._replaceCell(data.cell_id, data.cell_html);
                     this.showNotification('Pessoa alocada com sucesso!', 'success');
-                    setTimeout(() => location.reload(), 500);
                 }
             } catch (error) {
                 console.error('Error:', error);
@@ -247,9 +255,11 @@ document.addEventListener('alpine:init', () => {
                     entry_id: entryId,
                 });
 
+                const data = await response.json();
+
                 if (response.ok) {
+                    this._replaceCell(data.cell_id, data.cell_html);
                     this.showNotification('Removido com sucesso', 'success');
-                    setTimeout(() => location.reload(), 500);
                 }
             } catch (error) {
                 console.error('Error:', error);
@@ -261,23 +271,67 @@ document.addEventListener('alpine:init', () => {
         // LESSON NAME (per cell: schedule + class + day)
         // ─────────────────────────────────────────────
 
-        _lessonDebounce: null,
+        // Per-cell debounce so editing one lesson never cancels another's save.
+        _lessonTimers: {},     // cellKey -> timeout id
+        _lessonPending: {},    // cellKey -> payload not yet sent
+        _lessonInflight: [],   // promises of saves currently in transit
 
         updateLessonName(scheduleId, classId, dayIndex, lessonName) {
-            // Debounce to avoid excessive requests while typing
-            if (this._lessonDebounce) clearTimeout(this._lessonDebounce);
-            this._lessonDebounce = setTimeout(async () => {
-                try {
-                    await this._fetch('/schedule/lesson-name', {
-                        schedule_id: scheduleId,
-                        class_id: classId,
-                        day_index: dayIndex,
-                        lesson_name: lessonName,
-                    });
-                } catch (error) {
-                    console.error('Error updating lesson name:', error);
-                }
-            }, 500);
+            const key = `${classId}-${dayIndex}`;
+            this._lessonPending[key] = {
+                schedule_id: scheduleId,
+                class_id: classId,
+                day_index: dayIndex,
+                lesson_name: lessonName,
+            };
+
+            if (this._lessonTimers[key]) clearTimeout(this._lessonTimers[key]);
+            this._lessonTimers[key] = setTimeout(() => this._saveLesson(key), 500);
+        },
+
+        _saveLesson(key) {
+            if (this._lessonTimers[key]) {
+                clearTimeout(this._lessonTimers[key]);
+                delete this._lessonTimers[key];
+            }
+
+            const payload = this._lessonPending[key];
+            if (!payload) return null;
+            delete this._lessonPending[key];
+
+            const promise = this._fetch('/schedule/lesson-name', payload)
+                .catch((error) => console.error('Error updating lesson name:', error));
+
+            this._lessonInflight.push(promise);
+            promise.finally(() => {
+                this._lessonInflight = this._lessonInflight.filter((p) => p !== promise);
+            });
+
+            return promise;
+        },
+
+        // Send every pending lesson edit immediately and wait for all saves to finish.
+        async _flushLessons() {
+            Object.keys(this._lessonPending).forEach((key) => this._saveLesson(key));
+            await Promise.allSettled(this._lessonInflight);
+        },
+
+        // Best-effort save of pending lesson edits during page unload (close/refresh).
+        _beaconPendingLessons() {
+            const keys = Object.keys(this._lessonPending);
+            if (!keys.length || !navigator.sendBeacon) return;
+
+            const token = this._csrfToken();
+            keys.forEach((key) => {
+                const payload = this._lessonPending[key];
+                const data = new FormData();
+                data.append('_token', token);
+                data.append('schedule_id', payload.schedule_id);
+                data.append('class_id', payload.class_id);
+                data.append('day_index', payload.day_index);
+                data.append('lesson_name', payload.lesson_name ?? '');
+                navigator.sendBeacon('/schedule/lesson-name', data);
+            });
         },
 
         // ─────────────────────────────────────────────
@@ -301,8 +355,8 @@ document.addEventListener('alpine:init', () => {
                 if (!data.valid) {
                     this.showNotification(data.reason, 'error');
                 } else {
+                    this._replaceCell(data.cell_id, data.cell_html);
                     this.showNotification('Suplente alocado com sucesso!', 'success');
-                    setTimeout(() => location.reload(), 500);
                 }
             } catch (error) {
                 console.error('Error:', error);
@@ -318,9 +372,11 @@ document.addEventListener('alpine:init', () => {
                     substitute_id: substituteId,
                 });
 
+                const data = await response.json();
+
                 if (response.ok) {
+                    this._replaceCell(data.cell_id, data.cell_html);
                     this.showNotification('Suplente removido com sucesso', 'success');
-                    setTimeout(() => location.reload(), 500);
                 }
             } catch (error) {
                 console.error('Error:', error);
@@ -345,6 +401,20 @@ document.addEventListener('alpine:init', () => {
 
         _csrfToken() {
             return document.querySelector('meta[name="csrf-token"]')?.content || '';
+        },
+
+        // Swap a single grid cell in place (no full page reload) and re-bind Alpine
+        _replaceCell(cellId, html) {
+            if (!cellId || !html) return false;
+            const current = document.getElementById(cellId);
+            if (!current) return false;
+
+            current.outerHTML = html;
+            const fresh = document.getElementById(cellId);
+            if (fresh && window.Alpine) {
+                window.Alpine.initTree(fresh);
+            }
+            return true;
         },
 
         async _fetch(url, body = {}) {

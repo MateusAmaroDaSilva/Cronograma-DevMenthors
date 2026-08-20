@@ -179,7 +179,14 @@ class ScheduleController extends Controller
                 ->where('day_index', $validated['day'])
                 ->delete();
 
-            return response()->json(['valid' => true, 'message' => 'Pessoa alocada com sucesso']);
+            $class = SchoolClass::find($validated['class_id']);
+
+            return response()->json([
+                'valid' => true,
+                'message' => 'Pessoa alocada com sucesso',
+                'cell_id' => 'slot-' . $class->id . '-' . $validated['day'],
+                'cell_html' => $this->renderScheduleCell($schedule, $class, $validated['day']),
+            ]);
         } catch (\Illuminate\Validation\ValidationException $e) {
             return response()->json(['valid' => false, 'reason' => $e->errors()[array_key_first($e->errors())][0] ?? 'Erro de validação'], 422);
         } catch (\Exception $e) {
@@ -196,9 +203,44 @@ class ScheduleController extends Controller
             'entry_id' => 'required|integer|exists:schedule_entries,id',
         ]);
 
-        ScheduleEntry::destroy($validated['entry_id']);
+        $entry = ScheduleEntry::find($validated['entry_id']);
+        $schedule = Schedule::find($entry->schedule_id);
+        $class = SchoolClass::find($entry->class_id);
+        $day = $entry->day_index;
 
-        return response()->json(['success' => true, 'message' => 'Removido com sucesso']);
+        $entry->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Removido com sucesso',
+            'cell_id' => 'slot-' . $class->id . '-' . $day,
+            'cell_html' => $this->renderScheduleCell($schedule, $class, $day),
+        ]);
+    }
+
+    /**
+     * Render a single schedule cell to HTML (for AJAX swaps without a full reload)
+     */
+    protected function renderScheduleCell(Schedule $schedule, SchoolClass $class, int $day): string
+    {
+        $cellEntries = ScheduleEntry::where('schedule_id', $schedule->id)
+            ->where('class_id', $class->id)
+            ->where('day_index', $day)
+            ->with('person')
+            ->get();
+
+        $lesson = Lesson::where('schedule_id', $schedule->id)
+            ->where('class_id', $class->id)
+            ->where('day_index', $day)
+            ->first();
+
+        return view('schedule.partials.schedule-cell', [
+            'class' => $class,
+            'day' => $day,
+            'schedule' => $schedule,
+            'cellEntries' => $cellEntries,
+            'existingLessonName' => $lesson ? $lesson->lesson_name : '',
+        ])->render();
     }
 
     /**
